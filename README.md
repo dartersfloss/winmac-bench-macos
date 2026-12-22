@@ -82,6 +82,7 @@ Note: `presents.csv` is normally empty on native Metal (`WINMAC_GPU=metal`), so 
 - Keep `--fg 0` so frame generation doesn't mask real GPU or frame-pacing deltas.
 - Use a dedicated `--cache-dir` per build/flag arm when shader-cache keys differ; `--prewarm auto` and `--warmup auto` handle cold caches and retry once automatically.
 - On MacBook Air/Pro, verify macOS Low Power Mode is off before measuring: `pmset -g | grep lowpowermode`.
+- Close Chrome / Chromium browsers (Chrome, Arc, Brave, Edge, etc.) before measuring — an active Chromium `gpu-process` / renderer can contend with `WindowServer` / `CAMetalLayer nextDrawable` and inject `300–980 ms` `present_wait_ms` spikes (`run-bench-mac.py` prints a non-blocking pre-flight warning when one is detected).
 - Interleave runs (`A, B, A, B`) with a consistent cooldown between arms (e.g., 25–45 s) to control thermal drift.
 - Check the `cache: WARM` status line and `gpu_errors=0` / `skipped=` counts before trusting deltas.
 - Keep `winmac-bench-macos` separate from any `WinMac` checkout or PRs.

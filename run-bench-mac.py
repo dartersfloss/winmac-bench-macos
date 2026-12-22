@@ -364,6 +364,37 @@ def check_gpu_memory() -> int | None:
     return int(m.group(1)) if m else None
 
 
+CHROMIUM_GPU_APPS: tuple[tuple[str, str], ...] = (
+    ("Google Chrome", "Google Chrome Helper"),
+    ("Arc", "Arc Helper"),
+    ("Brave", "Brave Browser Helper"),
+    ("Microsoft Edge", "Microsoft Edge Helper"),
+    ("Chromium", "Chromium Helper"),
+    ("Opera", "Opera Helper"),
+    ("Vivaldi", "Vivaldi Helper"),
+)
+
+
+def detect_chromium_gpu_helpers(ps_output: str | None = None) -> list[str]:
+    if ps_output is None:
+        try:
+            ps_output = subprocess.check_output(
+                ["ps", "-axo", "command="],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            return []
+    found: list[str] = []
+    for line in ps_output.splitlines():
+        if "--type=gpu-process" not in line:
+            continue
+        for label, token in CHROMIUM_GPU_APPS:
+            if token in line and label not in found:
+                found.append(label)
+    return found
+
+
 def get_host_ram_bytes() -> int | None:
     try:
         out = subprocess.check_output(
@@ -1237,6 +1268,14 @@ def main() -> int:
         file=sys.stderr,
     )
     print(f"[bench-mac] run_dir={run_dir}", file=sys.stderr)
+    bg_browsers = detect_chromium_gpu_helpers()
+    if bg_browsers:
+        print(
+            f"[bench-mac] warning: Chromium GPU helper active ({', '.join(bg_browsers)}); "
+            "this can contend with WindowServer/CAMetalLayer nextDrawable and cause 300-980 ms present_wait_ms stalls — "
+            "close the browser for clean A/B pacing",
+            file=sys.stderr,
+        )
 
     # Step 1: seed pipelines + offline host prebuild when needed.
     if cache_dir is not None and seed_pipelines is not None:
