@@ -29,6 +29,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 SCORER = HERE / "score-bench-log.py"
+VISUAL_BRIDGE_BUILDER = HERE / "build-visual-bridge.py"
 DEFAULT_LOG_ROOT = HERE / "runs"
 
 TRACK_ALIASES: dict[str, str] = {
@@ -104,6 +105,10 @@ def resolve_bench_layout(
             virage_dir / "mods" / "virage.dll",
             virage_dir / "virage.dll",
         ])
+        if virage_dir.is_dir():
+            dll_candidates.extend(sorted(virage_dir.glob("*/tools/virage.dll")))
+            dll_candidates.extend(sorted(virage_dir.glob("*/mods/virage.dll")))
+            dll_candidates.extend(sorted(virage_dir.glob("*/virage.dll")))
     else:
         dll_candidates.append(HERE / "mods" / "virage.dll")
         upstream = HERE / "upstream"
@@ -113,8 +118,8 @@ def resolve_bench_layout(
     dll_path = next((p.resolve() for p in dll_candidates if p.is_file()), None)
     if dll_path is None:
         raise FileNotFoundError(
-            "Could not locate virage.dll. Pass --bench-dir /path/to/bench-mod-dir "
-            "(or set BENCH_DIR), or pass --mods-dir /path/to/dir."
+            "Could not locate tools/virage.dll. Unzip the VIrage release archive and pass "
+            "--bench-dir /path/to/virage-vX.Y.Z-win-x64 (or set BENCH_DIR), or pass --mods-dir /path/to/dir."
         )
 
     track_candidates: list[Path] = []
@@ -122,6 +127,8 @@ def resolve_bench_layout(
         track_candidates.append(tracks_dir)
     elif virage_dir is not None:
         track_candidates.append(virage_dir / "tracks")
+        if virage_dir.is_dir():
+            track_candidates.extend(sorted(virage_dir.glob("*/tracks")))
     else:
         upstream = HERE / "upstream"
         if upstream.is_dir():
@@ -131,8 +138,8 @@ def resolve_bench_layout(
     resolved_tracks = next((p.resolve() for p in track_candidates if p.is_dir()), None)
     if resolved_tracks is None:
         raise FileNotFoundError(
-            "Could not locate tracks/ directory. Pass --bench-dir /path/to/bench-mod-dir "
-            "(or set BENCH_DIR), or pass --tracks-dir /path/to/tracks."
+            "Could not locate tracks/ directory. Unzip the VIrage release archive and pass "
+            "--bench-dir /path/to/virage-vX.Y.Z-win-x64 (or set BENCH_DIR), or pass --tracks-dir /path/to/tracks."
         )
     return dll_path, resolved_tracks
 
@@ -651,6 +658,7 @@ def archive_run_artifacts(run_dir: Path, dest_dir: Path) -> None:
         "presents.csv",
         "metrics",
         "run-meta.json",
+        "visual-shots",
     ]
     for name in names:
         src = run_dir / name
@@ -748,6 +756,87 @@ def cleanup_wine_prefix(proc_env: dict[str, str], pass_label: str, game_name: st
         pass
 
 
+def find_game_window_id() -> str | None:
+    swift_code = (
+        "import CoreGraphics\n"
+        "let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []\n"
+        "var bestId: Int = -1; var bestArea: Double = 0\n"
+        "for w in list {\n"
+        "  let owner = (w[kCGWindowOwnerName as String] as? String ?? \"\").lowercased()\n"
+        "  if owner.contains(\"wine\") || owner.contains(\"winmac\") || owner.contains(\"game\") {\n"
+        "    if let b = w[kCGWindowBounds as String] as? [String: Any],\n"
+        "       let ww = b[\"Width\"] as? Double, let hh = b[\"Height\"] as? Double,\n"
+        "       let wid = w[kCGWindowNumber as String] as? Int, ww >= 320, hh >= 200 {\n"
+        "      let area = ww * hh\n"
+        "      if area > bestArea { bestArea = area; bestId = wid }\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+        "if bestId > 0 { print(bestId) }\n"
+    )
+    try:
+        out = subprocess.check_output(
+            ["swift", "-e", swift_code],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+        ).strip()
+        return out if out.isdigit() else None
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def capture_window_screencapture(out_png: Path) -> bool:
+    tmp_png = out_png.with_suffix(".png.tmp")
+    wid = find_game_window_id()
+    cmds = []
+    if wid:
+        cmds.append(["screencapture", "-l", wid, "-x", "-o", str(tmp_png)])
+    cmds.append(["screencapture", "-x", "-o", str(tmp_png)])
+    for cmd in cmds:
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0, check=False)
+            if proc.returncode == 0 and tmp_png.is_file() and tmp_png.stat().st_size > 0:
+                os.replace(tmp_png, out_png)
+                return True
+        except (subprocess.SubprocessError, OSError):
+            pass
+    try:
+        tmp_png.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return False
+
+
+def visual_bridge_dir_name(runtime: str, extra_env: dict[str, str]) -> tuple[str, str, bool]:
+    arch = "arm64" if runtime in ("arm64-crossarch", "arm64-fex") else "x86_64"
+    fsr4 = str(extra_env.get("WINMAC_FSR4", os.environ.get("WINMAC_FSR4", "0"))) in ("1", "412")
+    if arch == "arm64":
+        name = "metal-arm64-fsr4-visual" if fsr4 else "metal-arm64-visual"
+    else:
+        name = "metal-fsr4-visual" if fsr4 else "metal-visual"
+    return name, arch, fsr4
+
+
+def ensure_visual_bridge(repo: Path, runtime: str, extra_env: dict[str, str]) -> str | None:
+    if not VISUAL_BRIDGE_BUILDER.is_file():
+        return None
+    name, arch, fsr4 = visual_bridge_dir_name(runtime, extra_env)
+    cmd = [
+        sys.executable,
+        str(VISUAL_BRIDGE_BUILDER),
+        "--repo", str(repo),
+        "--out", str(repo / "target" / name),
+        "--arch", arch,
+    ]
+    if fsr4:
+        cmd.append("--fsr4")
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        return None
+    return name
+
+
 def execute_single_pass(
     repro: Path,
     repo: Path,
@@ -763,6 +852,11 @@ def execute_single_pass(
     abort_on_gpu_error: bool = True,
     stall_timeout: int = 75,
     max_live_gpu_bytes: int | None = None,
+    visual_shots: bool = False,
+    visual_capture: str = "auto",
+    visual_burst: int = 1,
+    visual_burst_stride: int = 4,
+    visual_bridge_dir: str | None = None,
 ) -> tuple[bool, bool]:
     pass_dir.mkdir(parents=True, exist_ok=True)
     (pass_dir / "metrics").mkdir(exist_ok=True)
@@ -776,6 +870,23 @@ def execute_single_pass(
     )
     combined_overrides = dict(bench_env)
     combined_overrides.update(extra_env)
+
+    shots_dir: Path | None = None
+    trigger_path: Path | None = None
+    use_metal_shots = False
+    if visual_shots:
+        shots_dir = pass_dir / "visual-shots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        trigger_path = shots_dir / ".trigger"
+        try:
+            trigger_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if visual_capture in ("auto", "metal") and visual_bridge_dir:
+            use_metal_shots = True
+            combined_overrides.setdefault("BRIDGE_DIR", visual_bridge_dir)
+            combined_overrides["WINMAC_VISUAL_SHOT_DIR"] = str(shots_dir)
+            combined_overrides["WINMAC_VISUAL_SHOT_TRIGGER"] = str(trigger_path)
 
     pass_meta = dict(meta_template)
     pass_meta["run_dir"] = str(pass_dir)
@@ -802,6 +913,130 @@ def execute_single_pass(
     last_log_poll = 0.0
     last_gpu_poll = 0.0
     hard_deadline = start_mono + startup_timeout + total_measured_s + len(passes) * pass_timeout
+
+    cur_pass_idx = 0
+    scheduled_shots: list[dict[str, Any]] = []
+    pending_metal_shots: list[dict[str, Any]] = []
+    completed_shots: list[dict[str, Any]] = []
+    shot_timeout_s = max(2.5, 1.5 + visual_burst * 0.8)
+
+    def expected_shot_files(label: str) -> list[Path]:
+        assert shots_dir is not None
+        if visual_burst <= 1:
+            return [shots_dir / f"{label}.png"]
+        return [shots_dir / f"{label}-b{i}.png" for i in range(visual_burst)]
+
+    def schedule_shot(label: str, delay_s: float, ev: dict[str, Any]) -> None:
+        prefix = f"p{max(1, cur_pass_idx)}-" if len(passes) > 1 else ""
+        full_label = f"{prefix}{label}"
+        scheduled_shots.append({
+            "label": full_label,
+            "due": time.monotonic() + delay_s,
+            "event": f"{ev.get('event')}:{ev.get('name')}",
+            "hour": ev.get("hour"),
+            "position": ev.get("position"),
+            "weather_hash": ev.get("weather_hash"),
+        })
+
+    def fire_shot(item: dict[str, Any]) -> None:
+        assert shots_dir is not None
+        label = item["label"]
+        now_iso_s = utc_now_iso()
+        if use_metal_shots and trigger_path is not None:
+            tmp_trig = trigger_path.with_suffix(".trigger.tmp")
+            tmp_trig.write_text(f"{label} {visual_burst} {visual_burst_stride}\n", encoding="utf-8")
+            os.replace(tmp_trig, trigger_path)
+            pending_metal_shots.append({
+                **item,
+                "triggered_utc": now_iso_s,
+                "deadline": time.monotonic() + shot_timeout_s,
+                "expected": expected_shot_files(label),
+            })
+            print(f"[{now_iso_s}] [{pass_label}] visual-shot trigger -> {label} (metal)", file=sys.stderr, flush=True)
+        else:
+            out_png = shots_dir / f"{label}.png"
+            ok = capture_window_screencapture(out_png)
+            completed_shots.append({
+                "label": label,
+                "files": [str(out_png)] if ok else [],
+                "capture_method": "screencapture" if ok else "screencapture-failed",
+                "wall_utc": now_iso_s,
+                "scenario_event": item["event"],
+                "hour": item["hour"],
+                "position": item["position"],
+                "weather_hash": item["weather_hash"],
+            })
+            print(
+                f"[{now_iso_s}] [{pass_label}] visual-shot {'saved' if ok else 'FAILED'} -> {out_png.name} (screencapture)",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def poll_pending_metal(force_fallback: bool = False) -> None:
+        if not pending_metal_shots or shots_dir is None:
+            return
+        now_m = time.monotonic()
+        still_pending: list[dict[str, Any]] = []
+        for item in pending_metal_shots:
+            expected: list[Path] = item["expected"]
+            present = [p for p in expected if p.is_file() and p.stat().st_size > 0]
+            if len(present) == len(expected):
+                completed_shots.append({
+                    "label": item["label"],
+                    "files": [str(p) for p in present],
+                    "capture_method": "metal",
+                    "wall_utc": item["triggered_utc"],
+                    "scenario_event": item["event"],
+                    "hour": item["hour"],
+                    "position": item["position"],
+                    "weather_hash": item["weather_hash"],
+                })
+                continue
+            if now_m >= item["deadline"] or force_fallback:
+                if present:
+                    completed_shots.append({
+                        "label": item["label"],
+                        "files": [str(p) for p in present],
+                        "capture_method": "metal-partial",
+                        "wall_utc": item["triggered_utc"],
+                        "scenario_event": item["event"],
+                        "hour": item["hour"],
+                        "position": item["position"],
+                        "weather_hash": item["weather_hash"],
+                    })
+                elif visual_capture == "auto" and not force_fallback:
+                    out_png = shots_dir / f"{item['label']}.png"
+                    ok = capture_window_screencapture(out_png)
+                    completed_shots.append({
+                        "label": item["label"],
+                        "files": [str(out_png)] if ok else [],
+                        "capture_method": "screencapture-fallback" if ok else "metal-timeout",
+                        "wall_utc": utc_now_iso(),
+                        "scenario_event": item["event"],
+                        "hour": item["hour"],
+                        "position": item["position"],
+                        "weather_hash": item["weather_hash"],
+                    })
+                    print(
+                        f"[{utc_now_iso()}] [{pass_label}] visual-shot metal timeout -> "
+                        f"{'screencapture-fallback OK' if ok else 'FAILED'} ({item['label']})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    completed_shots.append({
+                        "label": item["label"],
+                        "files": [],
+                        "capture_method": "metal-timeout",
+                        "wall_utc": item["triggered_utc"],
+                        "scenario_event": item["event"],
+                        "hour": item["hour"],
+                        "position": item["position"],
+                        "weather_hash": item["weather_hash"],
+                    })
+                continue
+            still_pending.append(item)
+        pending_metal_shots[:] = still_pending
 
     with log_path.open("w", encoding="utf-8") as log_f:
         proc = subprocess.Popen(
@@ -841,8 +1076,23 @@ def execute_single_pass(
                                         file=sys.stderr,
                                         flush=True,
                                     )
-                                    if ev.get("event") == "phase" and ev.get("name") == "flight":
+                                    if ev.get("event") == "pass":
+                                        cur_pass_idx += 1
+                                    elif ev.get("event") == "phase" and ev.get("name") == "flight":
                                         flight_started = True
+                                        if visual_shots:
+                                            schedule_shot("01-day-start", 2.0, ev)
+                                    elif ev.get("event") == "checkpoint" and visual_shots:
+                                        cname = ev.get("name")
+                                        if cname == "quarter":
+                                            schedule_shot("02-day-quarter", 0.0, ev)
+                                        elif cname == "half":
+                                            schedule_shot("03-night-half", 2.5, ev)
+                                        elif cname == "three_quarters":
+                                            schedule_shot("04-night-3q", 0.0, ev)
+                                            ps_idx = min(max(0, cur_pass_idx - 1), len(passes) - 1)
+                                            end_delay = min(12.0, max(2.0, passes[ps_idx].seconds * 0.20))
+                                            schedule_shot("05-night-end", end_delay, ev)
                                     elif ev.get("event") == "finish" and ev.get("name") == "session":
                                         finished = True
                                     elif ev.get("event") == "error":
@@ -851,6 +1101,13 @@ def execute_single_pass(
                                 markers_path.write_text(
                                     json.dumps(markers, indent=2) + "\n", encoding="utf-8"
                                 )
+                if visual_shots:
+                    due_now = [s for s in scheduled_shots if now_mono >= s["due"]]
+                    if due_now:
+                        scheduled_shots[:] = [s for s in scheduled_shots if now_mono < s["due"]]
+                        for s in due_now:
+                            fire_shot(s)
+                    poll_pending_metal(force_fallback=False)
                 if now_mono - last_log_poll >= 0.25 and log_path.is_file():
                     last_log_poll = now_mono
                     try:
@@ -897,6 +1154,12 @@ def execute_single_pass(
                         abort_reason = "gpu_mem_ceiling"
                         break
                 if finished:
+                    if visual_shots and pending_metal_shots:
+                        drain_until = time.monotonic() + shot_timeout_s
+                        while pending_metal_shots and time.monotonic() < drain_until:
+                            poll_pending_metal(force_fallback=False)
+                            if pending_metal_shots:
+                                time.sleep(0.1)
                     print(
                         f"[bench-mac] [{pass_label}] session finished; stopping WinMac...",
                         file=sys.stderr,
@@ -942,8 +1205,23 @@ def execute_single_pass(
             had_error = True
             abort_reason = "keyboard_interrupt"
         finally:
+            if visual_shots:
+                poll_pending_metal(force_fallback=True)
             stop_process_group(proc)
             cleanup_wine_prefix(proc_env, pass_label, game.name)
+            if visual_shots and shots_dir is not None:
+                manifest = {
+                    "track": meta_template.get("track"),
+                    "console": meta_template.get("console"),
+                    "repo_sha": meta_template.get("repo_sha"),
+                    "capture_mode": "metal" if use_metal_shots else "screencapture",
+                    "visual_capture_arg": visual_capture,
+                    "visual_burst": visual_burst,
+                    "shots": completed_shots,
+                }
+                (shots_dir / "manifest.json").write_text(
+                    json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+                )
             if abort_reason is not None:
                 pass_meta["abort_reason"] = abort_reason
                 (pass_dir / "run-meta.json").write_text(
@@ -1070,6 +1348,29 @@ def main() -> int:
         default=0.0,
         help="Live AGXAccelerator ceiling in GB (0 = auto 80%% of host RAM)",
     )
+    ap.add_argument(
+        "--visual-shots",
+        action="store_true",
+        help="Capture checkpoint PNGs during the measured pass (opt-in; off by default)",
+    )
+    ap.add_argument(
+        "--visual-capture",
+        choices=("auto", "metal", "screencapture"),
+        default="auto",
+        help="Visual capture backend when --visual-shots is set (default: auto)",
+    )
+    ap.add_argument(
+        "--visual-burst",
+        type=int,
+        default=1,
+        help="Frames to capture per checkpoint in Metal visual mode (1-16, default: 1)",
+    )
+    ap.add_argument(
+        "--visual-burst-stride",
+        type=int,
+        default=4,
+        help="Present frames between burst captures (default: 4)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Print resolved config and env without launching")
     args = ap.parse_args()
 
@@ -1157,6 +1458,15 @@ def main() -> int:
     # Explicit user --env / CLI flags win over defaults, except core VIRAGE/BENCHMARK wiring.
     combined_overrides = dict(bench_env)
     combined_overrides.update(extra_env)
+
+    visual_bridge_dir: str | None = None
+    if args.visual_shots and args.visual_capture in ("auto", "metal"):
+        vb_name, _, _ = visual_bridge_dir_name(args.runtime, extra_env)
+        visual_bridge_dir = vb_name
+        shots_preview = run_dir / "visual-shots"
+        combined_overrides.setdefault("BRIDGE_DIR", vb_name)
+        combined_overrides["WINMAC_VISUAL_SHOT_DIR"] = str(shots_preview)
+        combined_overrides["WINMAC_VISUAL_SHOT_TRIGGER"] = str(shots_preview / ".trigger")
 
     repo_sha = git_short_head(repo)
     rays_eff = str(combined_overrides.get("RAYS", os.environ.get("RAYS", "default")))
@@ -1277,6 +1587,20 @@ def main() -> int:
             file=sys.stderr,
         )
 
+    if args.visual_shots and args.visual_capture in ("auto", "metal"):
+        built = ensure_visual_bridge(repo, args.runtime, extra_env)
+        if built:
+            visual_bridge_dir = built
+        elif args.visual_capture == "metal":
+            print("[bench-mac] error: failed to build visual Metal bridge (--visual-capture metal)", file=sys.stderr)
+            return 1
+        else:
+            print(
+                "[bench-mac] warning: visual Metal bridge build failed; falling back to screencapture",
+                file=sys.stderr,
+            )
+            visual_bridge_dir = None
+
     # Step 1: seed pipelines + offline host prebuild when needed.
     if cache_dir is not None and seed_pipelines is not None:
         seed_pipelines_if_needed(cache_dir, seed_pipelines)
@@ -1394,6 +1718,11 @@ def main() -> int:
             abort_on_gpu_error=abort_on_gpu_error,
             stall_timeout=args.stall_timeout,
             max_live_gpu_bytes=max_live_gpu_bytes,
+            visual_shots=args.visual_shots,
+            visual_capture=args.visual_capture,
+            visual_burst=max(1, min(16, args.visual_burst)),
+            visual_burst_stride=max(1, min(60, args.visual_burst_stride)),
+            visual_bridge_dir=visual_bridge_dir,
         )
         scored = run_scorer_json(run_dir)
         cache_info = (scored or {}).get("cache") or {}
