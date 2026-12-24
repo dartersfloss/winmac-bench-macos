@@ -2,10 +2,13 @@
 
 Standalone macOS benchmark runner and Metal log scorer for WinMac.
 
-This repository contains **only** two pure-Python (stdlib) helper scripts:
+This repository contains pure-Python (stdlib) helper scripts plus a small opt-in Metal capture header:
 
-- `run-bench-mac.py` — launches a WinMac checkout with `WINMAC_MODS_DIR` pointing at a user-supplied `scenario.jsonl` benchmark mod pack (`tools/` + `tracks/`), records live UTC phase timestamps, handles warm-cache checks and clean shutdown, and scores the run.
+- `run-bench-mac.py` — launches a WinMac checkout with `WINMAC_MODS_DIR` pointing at a user-supplied `scenario.jsonl` benchmark mod pack (`tools/` + `tracks/`), records live UTC phase timestamps, handles warm-cache checks and clean shutdown, optionally captures full-res visual checkpoints (`--visual-shots`), and scores the run.
 - `score-bench-log.py` — slices WinMac's native Metal frame/CPU summaries against `scenario.jsonl` phase markers, reports warm/cold shader-cache status, and supports side-by-side `--compare` and `--json` output.
+- `visual-shot.h` + `build-visual-bridge.py` — opt-in Metal 4 / Metal 3 full-resolution frame capture hook compiled into `<repo>/target/metal-*-visual` via a temporary stage (never modifies tracked files in your WinMac checkout; works even when the display is locked, asleep, or occluded).
+- `compare-visuals.py` — compares matched checkpoint PNGs between Reference and Candidate runs using `ffmpeg` (SSIM, PSNR, signalstats luma, 8×8 worst-tile diff, `Ref | Cand | 6× Diff` contact sheets, 1:1 worst-tile zooms, optional `--baseline2` noise floor, optional `WINMAC_METAL_FRAME_LEVELS` parse, and pluggable `--judge none|gemini|omlx|auto`).
+- `check-burst-flicker.py` — analyzes consecutive-frame burst captures (`--visual-burst 6 --visual-burst-stride 1`) with 2nd-order temporal blink residuals (`|b_k - avg(b_{k-1}, b_{k+1})|`) and 1:1 3-frame triplet zooms over upper/far scenery.
 
 No game assets, executables, benchmark mod DLLs, or track files are included or redistributed here.
 
@@ -13,6 +16,7 @@ No game assets, executables, benchmark mod DLLs, or track files are included or 
 
 - macOS on Apple Silicon
 - Python **3.11+** (uses stdlib `tomllib`)
+- `ffmpeg` / `ffprobe` (optional; only required for `compare-visuals.py` and `check-burst-flicker.py`, e.g. `brew install ffmpeg`)
 - A local **WinMac** checkout (with `tools/macos/repro-native.sh` and built dependencies)
 - Your own unzipped `scenario.jsonl` benchmark mod pack (containing `tools/` with the mod DLL and `tracks/`)
 - Your own game executable path
@@ -61,6 +65,38 @@ Optional overrides `--mods-dir` and `--tracks-dir` let you point directly at cus
 - `--fps-cap <N>`: convenience flag for `WINMAC_FRAME_RATE`
 - `--env KEY=VAL`: repeatable extra environment override
 - `--prewarm auto|always|off` / `--warmup auto|always|off` / `--allow-cold`
+- `--visual-shots` / `--visual-capture auto|metal|screencapture` / `--visual-burst N` / `--visual-burst-stride N`: opt-in checkpoint PNG capture during measured passes (disabled by default for pure FPS benchmarks)
+
+## Visual A/B & Temporal Blink Checks
+
+Keep timed FPS runs clean (omit `--visual-shots`), then run dedicated visual verification passes when testing rendering or Metal bridge PRs:
+
+```bash
+# 1. Capture 5 settled day + night checkpoints (Reference vs Candidate):
+./run-bench-mac.py --track downtown --console series-x --rays 1 --fg 0 \
+  --runtime arm64-crossarch --out-dir runs/ref --visual-shots
+
+./run-bench-mac.py --track downtown --console series-x --rays 1 --fg 0 \
+  --runtime arm64-crossarch --out-dir runs/cand --visual-shots \
+  --env WINMAC_MTL4_CLAMP_BARRIER=1
+
+# 2. Generate SSIM/PSNR, 8x8 worst-tile diffs, contact sheets, and 1:1 zooms:
+./compare-visuals.py runs/ref runs/cand --out runs/compare --judge none
+
+# Optional: automated Gemini vision judge (reads GEMINI_API_KEY env or ~/.config/winmac-visual/gemini.env)
+# or local OpenAI-compatible omlx VLM (--judge omlx --omlx-url http://127.0.0.1:8000/v1):
+./compare-visuals.py runs/ref runs/cand --out runs/compare --judge gemini
+
+# 3. Check consecutive frames for inter-frame blinking (e.g. far trees/buildings):
+./run-bench-mac.py --track downtown --console series-x --rays 1 --fg 0 \
+  --runtime arm64-crossarch --out-dir runs/burst6 \
+  --visual-shots --visual-capture metal --visual-burst 6 --visual-burst-stride 1
+
+./check-burst-flicker.py runs/burst6 --out runs/blink-report
+```
+
+- **How Metal capture works:** `build-visual-bridge.py` stages a temporary copy of `<repo>/tools`, injects `visual-shot.h`, and compiles `<repo>/target/metal-arm64-visual` (or `metal-visual` for Rosetta). Your WinMac checkout stays `git status`-clean, and captures work even if your display locks or sleeps during remote runs. If `--visual-capture auto` cannot build the visual bridge, it falls back to `screencapture`.
+- **Keep captured frames local:** Do not commit or upload game screenshots to public repositories.
 
 ## Scoring & Comparing Runs
 
