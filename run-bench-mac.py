@@ -105,6 +105,10 @@ def resolve_bench_layout(
             virage_dir / "mods" / "virage.dll",
             virage_dir / "virage.dll",
         ])
+        if virage_dir.is_dir():
+            dll_candidates.extend(sorted(virage_dir.glob("*/tools/virage.dll")))
+            dll_candidates.extend(sorted(virage_dir.glob("*/mods/virage.dll")))
+            dll_candidates.extend(sorted(virage_dir.glob("*/virage.dll")))
     else:
         dll_candidates.append(HERE / "mods" / "virage.dll")
         upstream = HERE / "upstream"
@@ -114,8 +118,8 @@ def resolve_bench_layout(
     dll_path = next((p.resolve() for p in dll_candidates if p.is_file()), None)
     if dll_path is None:
         raise FileNotFoundError(
-            "Could not locate virage.dll. Pass --bench-dir /path/to/bench-mod-dir "
-            "(or set BENCH_DIR), or pass --mods-dir /path/to/dir."
+            "Could not locate tools/virage.dll. Unzip the VIrage release archive and pass "
+            "--bench-dir /path/to/virage-vX.Y.Z-win-x64 (or set BENCH_DIR), or pass --mods-dir /path/to/dir."
         )
 
     track_candidates: list[Path] = []
@@ -123,6 +127,8 @@ def resolve_bench_layout(
         track_candidates.append(tracks_dir)
     elif virage_dir is not None:
         track_candidates.append(virage_dir / "tracks")
+        if virage_dir.is_dir():
+            track_candidates.extend(sorted(virage_dir.glob("*/tracks")))
     else:
         upstream = HERE / "upstream"
         if upstream.is_dir():
@@ -132,8 +138,8 @@ def resolve_bench_layout(
     resolved_tracks = next((p.resolve() for p in track_candidates if p.is_dir()), None)
     if resolved_tracks is None:
         raise FileNotFoundError(
-            "Could not locate tracks/ directory. Pass --bench-dir /path/to/bench-mod-dir "
-            "(or set BENCH_DIR), or pass --tracks-dir /path/to/tracks."
+            "Could not locate tracks/ directory. Unzip the VIrage release archive and pass "
+            "--bench-dir /path/to/virage-vX.Y.Z-win-x64 (or set BENCH_DIR), or pass --tracks-dir /path/to/tracks."
         )
     return dll_path, resolved_tracks
 
