@@ -27,7 +27,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)")
 KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
 METAL_CACHE_RE = re.compile(
-    r"winmac_metal:\s*shader cache\s+(.+?)\s+\(compiler=([^,]+),\s*(\d+)\s+shards read"
+    r"winmac_metal:\s*shader cache\s+(.+?)\s+\(compiler=([^,]+),\s*(\d+)\s+(?:shards|pipeline archives) read"
 )
 SHADER_CACHE_DIR_RE = re.compile(r"winmac_gpu::shader_cache:\s*shader cache dir=(.+)$")
 
